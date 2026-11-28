@@ -1,0 +1,10 @@
+/target/
+/vendor/ffmpeg-lgpl/
+/node_modules/
+*.mkv
+*.mp4
+*.tmp
+*.partial.mkv
+*.manifest.json
+.DS_Store
+Thumbs.db
