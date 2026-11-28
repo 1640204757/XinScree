@@ -31,6 +31,7 @@ const KSDATAFORMAT_SUBTYPE_PCM_D1: u32 = 0x0000_0001;
 pub struct AudioPcmChunk {
     pub track_idx: usize,
     pub pcm_i16_stereo: Vec<i16>,
+    #[allow(dead_code)]
     pub pts_100ns: i64,
     pub peak_db: f32,
 }
@@ -332,7 +333,7 @@ pub fn run_wasapi_capture(
     let mut last_segment = 0;
 
     while !stop_flag.load(Ordering::Acquire) {
-        let mut packet_len = unsafe { capture_client.GetNextPacketSize().unwrap_or(0) };
+        let mut packet_len = unsafe { capture_client.GetNextPacketSize()? };
         if packet_len == 0 {
             let Some((segment_start, _)) = clock.active_segment() else {
                 std::thread::sleep(Duration::from_millis(5));
@@ -389,7 +390,7 @@ pub fn run_wasapi_capture(
                 unsafe {
                     capture_client.ReleaseBuffer(num_frames)?;
                 }
-                packet_len = unsafe { capture_client.GetNextPacketSize().unwrap_or(0) };
+                packet_len = unsafe { capture_client.GetNextPacketSize()? };
                 continue;
             };
             if last_segment != segment_start {
@@ -415,7 +416,7 @@ pub fn run_wasapi_capture(
                 unsafe {
                     capture_client.ReleaseBuffer(num_frames)?;
                 }
-                packet_len = unsafe { capture_client.GetNextPacketSize().unwrap_or(0) };
+                packet_len = unsafe { capture_client.GetNextPacketSize()? };
                 continue;
             }
             let rel_qpc_100ns =
@@ -488,7 +489,7 @@ pub fn run_wasapi_capture(
                 emitted_frames_48k += (pad + dst_frames) as u64;
             }
 
-            packet_len = unsafe { capture_client.GetNextPacketSize().unwrap_or(0) };
+            packet_len = unsafe { capture_client.GetNextPacketSize()? };
         }
     }
 

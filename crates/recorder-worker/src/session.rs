@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,8 +42,114 @@ enum MuxItem {
     Audio {
         track_idx: usize,
         pkt: crate::encode::EncodedAudioPacket,
-        peak_db: f32,
     },
+}
+
+const AUDIO_SOURCE_SYSTEM: usize = 0;
+const AUDIO_SOURCE_MIC: usize = 1;
+const MAX_AUDIO_SKEW_SAMPLES: usize = 48_000 * 2 / 4;
+
+#[derive(Clone, Copy)]
+struct AudioMeterStats {
+    system_audio_packets: u64,
+    mic_audio_packets: u64,
+    system_peak_db: f32,
+    mic_peak_db: f32,
+}
+
+impl Default for AudioMeterStats {
+    fn default() -> Self {
+        Self {
+            system_audio_packets: 0,
+            mic_audio_packets: 0,
+            system_peak_db: -96.0,
+            mic_peak_db: -96.0,
+        }
+    }
+}
+
+struct StereoPcmMixer {
+    has_system: bool,
+    has_mic: bool,
+    sys_buf: VecDeque<i16>,
+    mic_buf: VecDeque<i16>,
+    emitted_frames: u64,
+}
+
+impl StereoPcmMixer {
+    fn new(has_system: bool, has_mic: bool) -> Self {
+        Self {
+            has_system,
+            has_mic,
+            sys_buf: VecDeque::new(),
+            mic_buf: VecDeque::new(),
+            emitted_frames: 0,
+        }
+    }
+
+    fn next_pts_and_advance(&mut self, sample_count: usize) -> i64 {
+        let pts_100ns = (self.emitted_frames as i128 * 10_000_000i128 / 48_000i128) as i64;
+        self.emitted_frames += (sample_count / 2) as u64;
+        pts_100ns
+    }
+
+    fn push(&mut self, source_idx: usize, pcm_i16_stereo: &[i16]) -> Option<(Vec<i16>, i64)> {
+        if pcm_i16_stereo.is_empty() {
+            return None;
+        }
+        if !self.has_system || !self.has_mic {
+            let even_len = pcm_i16_stereo.len() & !1;
+            if even_len == 0 {
+                return None;
+            }
+            let pts = self.next_pts_and_advance(even_len);
+            return Some((pcm_i16_stereo[..even_len].to_vec(), pts));
+        }
+
+        if source_idx == AUDIO_SOURCE_SYSTEM {
+            self.sys_buf.extend(pcm_i16_stereo.iter().copied());
+        } else if source_idx == AUDIO_SOURCE_MIC {
+            self.mic_buf.extend(pcm_i16_stereo.iter().copied());
+        }
+
+        let common = self.sys_buf.len().min(self.mic_buf.len()) & !1;
+        let mut out = Vec::with_capacity(common);
+        for _ in 0..common {
+            let sys_s = self.sys_buf.pop_front().unwrap_or(0) as i32;
+            let mic_s = self.mic_buf.pop_front().unwrap_or(0) as i32;
+            out.push((sys_s + mic_s).clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+        }
+
+        if self.sys_buf.len() > MAX_AUDIO_SKEW_SAMPLES && self.mic_buf.is_empty() {
+            let excess = (self.sys_buf.len() - MAX_AUDIO_SKEW_SAMPLES) & !1;
+            out.extend(self.sys_buf.drain(..excess));
+        } else if self.mic_buf.len() > MAX_AUDIO_SKEW_SAMPLES && self.sys_buf.is_empty() {
+            let excess = (self.mic_buf.len() - MAX_AUDIO_SKEW_SAMPLES) & !1;
+            out.extend(self.mic_buf.drain(..excess));
+        }
+
+        if out.is_empty() {
+            None
+        } else {
+            let pts = self.next_pts_and_advance(out.len());
+            Some((out, pts))
+        }
+    }
+
+    fn finish(&mut self) -> Option<(Vec<i16>, i64)> {
+        let total = self.sys_buf.len().max(self.mic_buf.len()) & !1;
+        if total == 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(total);
+        for _ in 0..total {
+            let sys_s = self.sys_buf.pop_front().unwrap_or(0) as i32;
+            let mic_s = self.mic_buf.pop_front().unwrap_or(0) as i32;
+            out.push((sys_s + mic_s).clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+        }
+        let pts = self.next_pts_and_advance(out.len());
+        Some((out, pts))
+    }
 }
 
 struct SessionStatus {
@@ -313,36 +420,22 @@ fn run_pipeline(
     )?;
 
     let encoder_name = video_encoder.encoder_name.clone();
-    let audio_track_count =
-        usize::from(config.audio.system_audio) + usize::from(config.audio.mic_audio);
+    let has_system_audio = config.audio.system_audio;
+    let has_mic_audio = config.audio.mic_audio;
+    let audio_track_count = usize::from(has_system_audio || has_mic_audio);
 
-    let mut aac_encoders = Vec::<(usize, MfAudioEncoder)>::new();
-    let mut next_track_idx = 0usize;
-    let system_track_idx = if config.audio.system_audio {
-        let idx = next_track_idx;
-        next_track_idx += 1;
-        aac_encoders.push((
-            idx,
-            MfAudioEncoder::new(config.audio.sample_rate, config.audio.audio_bitrate_bps)?,
-        ));
-        Some(idx)
-    } else {
-        None
-    };
-    let mic_track_idx = if config.audio.mic_audio {
-        let idx = next_track_idx;
-        aac_encoders.push((
-            idx,
-            MfAudioEncoder::new(config.audio.sample_rate, config.audio.audio_bitrate_bps)?,
-        ));
-        Some(idx)
+    let mut aac_encoder = if audio_track_count > 0 {
+        Some(MfAudioEncoder::new(
+            config.audio.sample_rate,
+            config.audio.audio_bitrate_bps,
+        )?)
     } else {
         None
     };
 
-    let audio_extradata = aac_encoders
-        .first()
-        .map(|(_, enc)| enc.extradata.clone())
+    let audio_extradata = aac_encoder
+        .as_ref()
+        .map(|enc| enc.extradata.clone())
         .unwrap_or_else(|| vec![0x11, 0x90]);
 
     let output_mp4 = PathBuf::from(&config.output_path);
@@ -426,7 +519,7 @@ fn run_pipeline(
     });
 
     let mut audio_handles = Vec::new();
-    if let Some(sys_idx) = system_track_idx {
+    if has_system_audio {
         let tx = audio_tx.clone();
         let stop = external_stop.clone();
         let dev_id = config.audio.system_device_id.clone();
@@ -434,10 +527,10 @@ fn run_pipeline(
         let pause = control.pause.clone();
         audio_handles.push(thread::spawn(move || {
             let _stop_on_exit = StopOnExit(stop.clone());
-            run_wasapi_capture(sys_idx, true, dev_id, clock, stop, pause, tx)
+            run_wasapi_capture(AUDIO_SOURCE_SYSTEM, true, dev_id, clock, stop, pause, tx)
         }));
     }
-    if let Some(mic_idx) = mic_track_idx {
+    if has_mic_audio {
         let tx = audio_tx.clone();
         let stop = external_stop.clone();
         let dev_id = config.audio.mic_device_id.clone();
@@ -445,39 +538,50 @@ fn run_pipeline(
         let pause = control.pause.clone();
         audio_handles.push(thread::spawn(move || {
             let _stop_on_exit = StopOnExit(stop.clone());
-            run_wasapi_capture(mic_idx, false, dev_id, clock, stop, pause, tx)
+            run_wasapi_capture(AUDIO_SOURCE_MIC, false, dev_id, clock, stop, pause, tx)
         }));
     }
     drop(audio_tx);
 
-    // Audio encoder thread
+    let audio_meter = Arc::new(Mutex::new(AudioMeterStats::default()));
+    let audio_meter_enc = audio_meter.clone();
+
+    // Audio mixer + encoder thread (always outputs at most 1 AAC track for player compatibility)
     let mux_tx_audio = mux_tx.clone();
     let audio_enc_stop = external_stop.clone();
     let audio_enc_handle = thread::spawn(move || -> Result<()> {
         // 无音轨时队列一开始就关闭，属于正常退出。
         let _stop_on_exit = (audio_track_count > 0).then(|| StopOnExit(audio_enc_stop));
+        let mut mixer = StereoPcmMixer::new(has_system_audio, has_mic_audio);
         while let Ok(chunk) = audio_rx.recv() {
-            if let Some((_, enc)) = aac_encoders
-                .iter_mut()
-                .find(|(id, _)| *id == chunk.track_idx)
             {
-                let pkts = enc.encode_pcm(&chunk.pcm_i16_stereo, chunk.pts_100ns)?;
+                let mut m = audio_meter_enc.lock().unwrap();
+                if chunk.track_idx == AUDIO_SOURCE_SYSTEM {
+                    m.system_audio_packets += 1;
+                    m.system_peak_db = m.system_peak_db.max(chunk.peak_db);
+                } else if chunk.track_idx == AUDIO_SOURCE_MIC {
+                    m.mic_audio_packets += 1;
+                    m.mic_peak_db = m.mic_peak_db.max(chunk.peak_db);
+                }
+            }
+            if let (Some(enc), Some((mixed_pcm, pts_100ns))) = (
+                aac_encoder.as_mut(),
+                mixer.push(chunk.track_idx, &chunk.pcm_i16_stereo),
+            ) {
+                let pkts = enc.encode_pcm(&mixed_pcm, pts_100ns)?;
                 for pkt in pkts {
-                    let _ = mux_tx_audio.send(MuxItem::Audio {
-                        track_idx: chunk.track_idx,
-                        pkt,
-                        peak_db: chunk.peak_db,
-                    });
+                    let _ = mux_tx_audio.send(MuxItem::Audio { track_idx: 0, pkt });
                 }
             }
         }
-        for (track_idx, mut enc) in aac_encoders {
+        if let Some(mut enc) = aac_encoder {
+            if let Some((tail_pcm, pts_100ns)) = mixer.finish() {
+                for pkt in enc.encode_pcm(&tail_pcm, pts_100ns)? {
+                    let _ = mux_tx_audio.send(MuxItem::Audio { track_idx: 0, pkt });
+                }
+            }
             for pkt in enc.drain()? {
-                let _ = mux_tx_audio.send(MuxItem::Audio {
-                    track_idx,
-                    pkt,
-                    peak_db: -96.0,
-                });
+                let _ = mux_tx_audio.send(MuxItem::Audio { track_idx: 0, pkt });
             }
         }
         Ok(())
@@ -523,7 +627,7 @@ fn run_pipeline(
         } else {
             None
         };
-        let mut pending_audio = Vec::<(usize, crate::encode::EncodedAudioPacket, f32)>::new();
+        let mut pending_audio = Vec::<(usize, crate::encode::EncodedAudioPacket)>::new();
 
         let mut stats = RecordingStats {
             system_peak_db: -96.0,
@@ -547,6 +651,15 @@ fn run_pipeline(
                     stats.source_frames = capture.source_frames;
                     stats.duplicated_frames = capture.duplicated_frames;
                     stats.dropped_frames = capture.dropped_frames;
+                    {
+                        let mut m = audio_meter.lock().unwrap();
+                        stats.system_audio_packets = m.system_audio_packets;
+                        stats.mic_audio_packets = m.mic_audio_packets;
+                        stats.system_peak_db = m.system_peak_db;
+                        stats.mic_peak_db = m.mic_peak_db;
+                        m.system_peak_db = -96.0;
+                        m.mic_peak_db = -96.0;
+                    }
                     stats.bytes_written = fs::metadata(&partial_mkv).map_or(stats.bytes_written, |m| m.len());
                     control.update_stats(&stats, false);
                 }
@@ -577,15 +690,8 @@ fn run_pipeline(
                                     config.audio.audio_bitrate_bps,
                                     &audio_extradata,
                                 )?;
-                                for (track_idx, apkt, peak_db) in pending_audio.drain(..) {
+                                for (track_idx, apkt) in pending_audio.drain(..) {
                                     opened.write_audio(track_idx, &apkt.data, apkt.pts_100ns, apkt.duration_100ns)?;
-                                    if Some(track_idx) == system_track_idx {
-                                        stats.system_audio_packets += 1;
-                                        stats.system_peak_db = peak_db;
-                                    } else if Some(track_idx) == mic_track_idx {
-                                        stats.mic_audio_packets += 1;
-                                        stats.mic_peak_db = peak_db;
-                                    }
                                 }
                                 muxer = Some(opened);
                             }
@@ -617,18 +723,11 @@ fn run_pipeline(
                                 last_flush = Instant::now();
                             }
                         }
-                        Ok(MuxItem::Audio { track_idx, pkt, peak_db }) => {
+                        Ok(MuxItem::Audio { track_idx, pkt }) => {
                             if let Some(m) = muxer.as_mut() {
                                 m.write_audio(track_idx, &pkt.data, pkt.pts_100ns, pkt.duration_100ns)?;
-                                if Some(track_idx) == system_track_idx {
-                                    stats.system_audio_packets += 1;
-                                    stats.system_peak_db = peak_db;
-                                } else if Some(track_idx) == mic_track_idx {
-                                    stats.mic_audio_packets += 1;
-                                    stats.mic_peak_db = peak_db;
-                                }
                             } else if pending_audio.len() < 512 {
-                                pending_audio.push((track_idx, pkt, peak_db));
+                                pending_audio.push((track_idx, pkt));
                             }
                         }
                         Err(_) => break,
@@ -647,10 +746,19 @@ fn run_pipeline(
         };
 
         let c = *counters.lock().unwrap();
+        let m = *audio_meter.lock().unwrap();
         (stats.elapsed_ms, stats.paused_ms) = clock.milliseconds();
         stats.source_frames = c.source_frames;
         stats.duplicated_frames = c.duplicated_frames;
         stats.dropped_frames = c.dropped_frames;
+        stats.system_audio_packets = m.system_audio_packets;
+        stats.mic_audio_packets = m.mic_audio_packets;
+        if m.system_peak_db > -96.0 {
+            stats.system_peak_db = m.system_peak_db;
+        }
+        if m.mic_peak_db > -96.0 {
+            stats.mic_peak_db = m.mic_peak_db;
+        }
         stats.bytes_written = bytes;
         stats.last_commit_ms = last_video_pts_ms;
         manifest.last_committed_pts_ms = last_video_pts_ms;
@@ -716,4 +824,37 @@ fn run_pipeline(
         stats,
         error: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AUDIO_SOURCE_MIC, AUDIO_SOURCE_SYSTEM, StereoPcmMixer};
+
+    #[test]
+    fn single_source_passes_through_with_monotonic_pts() {
+        let mut mixer = StereoPcmMixer::new(false, true);
+        let (pcm1, pts1) = mixer.push(AUDIO_SOURCE_MIC, &[100, -100, 200, -200]).unwrap();
+        assert_eq!(pcm1, vec![100, -100, 200, -200]);
+        assert_eq!(pts1, 0);
+
+        let (_pcm2, pts2) = mixer.push(AUDIO_SOURCE_MIC, &[300, -300]).unwrap();
+        assert_eq!(pts2, (2i64 * 10_000_000) / 48_000);
+        assert!(mixer.finish().is_none());
+    }
+
+    #[test]
+    fn dual_sources_mix_with_saturation_and_drain_tail() {
+        let mut mixer = StereoPcmMixer::new(true, true);
+        assert!(mixer.push(AUDIO_SOURCE_SYSTEM, &[1000, 30000, -20000, 500]).is_none());
+
+        let (mixed, pts) = mixer
+            .push(AUDIO_SOURCE_MIC, &[500, 10000, -20000, -500, 123, 456])
+            .unwrap();
+        assert_eq!(pts, 0);
+        assert_eq!(mixed, vec![1500, i16::MAX, i16::MIN, 0]);
+
+        let (tail, tail_pts) = mixer.finish().unwrap();
+        assert_eq!(tail, vec![123, 456]);
+        assert_eq!(tail_pts, (2i64 * 10_000_000) / 48_000);
+    }
 }
